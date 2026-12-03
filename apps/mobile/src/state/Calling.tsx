@@ -1,6 +1,7 @@
 import React, {
   createContext,
   useContext,
+  useCallback,
   useEffect,
   useEffectEvent,
   useRef,
@@ -31,6 +32,8 @@ import {
   queueCallEnd,
   restoreCallOutbox,
 } from "../services/callOutbox";
+import { noteCompletedCall } from "../services/reviewStorage";
+import { pauseMissedAlertRegistration } from "../services/missedAlertRegistration";
 import { useSession } from "./Session";
 import { useCallReadiness } from "./CallReadiness";
 
@@ -45,7 +48,8 @@ interface CallView {
   invitePhone: string | null;
 }
 interface Calling extends CallView {
-  start: (phone: string) => Promise<void>;
+  start: (phone: string, missedCallId?: string) => Promise<void>;
+  canStartOutgoing: () => boolean;
   answer: () => Promise<void>;
   end: () => Promise<void>;
   logOut: () => Promise<void>;
@@ -65,6 +69,7 @@ const initial: CallView = {
 const Context = createContext<Calling>({
   ...initial,
   async start() {},
+  canStartOutgoing: () => false,
   async answer() {},
   async end() {},
   async logOut() {},
@@ -207,10 +212,11 @@ export function CallingProvider({ children }: React.PropsWithChildren) {
       await end();
     }
   }
-  async function start(phone: string) {
-    if (outgoing.current?.active || !user) return;
-    if (current.current.call && !isTerminal(current.current.call.status))
-      return;
+  const canStartOutgoing = useCallback(() =>
+    !!auth.currentUser && !outgoing.current?.active && !nativeId.current &&
+    (!current.current.call || isTerminal(current.current.call.status)), []);
+  async function start(phone: string, missedCallId?: string) {
+    if (!user || auth.currentUser?.uid !== user.uid || !canStartOutgoing()) return;
     const uid = user.uid;
     const id = randomUUID();
     const flush = flushPending.current;
@@ -233,7 +239,7 @@ export function CallingProvider({ children }: React.PropsWithChildren) {
       },
       create: async () => {
         await waitForTestCallStart("before-request", id);
-        const call = await api<CallRecord>("startCall", { phone, requestId: id })
+        const call = await api<CallRecord>("startCall", { phone, requestId: id, ...(missedCallId ? { missedCallId } : {}) })
           .catch(error => { throw callStartError(error); });
         await waitForTestCallStart("after-response", id);
         return call;
@@ -333,6 +339,18 @@ export function CallingProvider({ children }: React.PropsWithChildren) {
     if (current.current.call) reportIncoming(current.current.call);
   });
   const uid = user?.uid;
+  const reviewCall = view.call;
+  const reviewConnectedAt = view.connectedAt;
+  useEffect(() => {
+    if (!uid || !reviewCall || reviewCall.status !== "ended" || reviewConnectedAt === null ||
+        (reviewCall.callerId !== uid && reviewCall.calleeId !== uid)) return;
+    noteCompletedCall(uid, {
+      id: reviewCall.id,
+      status: reviewCall.status,
+      connectedAt: reviewConnectedAt,
+      endedAt: reviewCall.endedAtMs ?? Date.now(),
+    });
+  }, [uid, reviewCall, reviewConnectedAt]);
   useEffect(() => {
     if (readiness.canCall) {
       refreshRegistration.current();
@@ -495,6 +513,7 @@ export function CallingProvider({ children }: React.PropsWithChildren) {
       value={{
         ...view,
         start,
+        canStartOutgoing,
         answer,
         end,
         logOut: async () => {
@@ -502,6 +521,7 @@ export function CallingProvider({ children }: React.PropsWithChildren) {
           if (outgoing.current?.active || (current.current.call && !isTerminal(current.current.call.status)))
             throw new Error("A call is still in progress.");
           const resume = pauseRegistration.current();
+          const resumeMissedAlerts = pauseMissedAlertRegistration(uid);
           try {
             const registration = await prepareDeviceRegistration();
             await api("unregisterDevice", registration);
@@ -510,6 +530,8 @@ export function CallingProvider({ children }: React.PropsWithChildren) {
           } catch (error) {
             resume();
             throw error;
+          } finally {
+            resumeMissedAlerts();
           }
         },
         toggleMute: () => {

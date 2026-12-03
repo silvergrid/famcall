@@ -173,5 +173,13 @@ export const fr = {
   "version": "Version {version}",
   "noEmergency": "FamCall ne permet pas les appels d’urgence.",
   "contactsPermission": "Choisissez une personne dans vos contacts pour l’ajouter à FamCall.",
-  "testBuild": "Version de test locale"
+  "testBuild": "Version de test locale",
+  "missedCallAlerts": "Alertes d’appels manqués",
+  "missedCallAlertsDetail": "Activez les notifications du téléphone pour les appels FamCall sans réponse.",
+  "missedCallAlertsEnabled": "Les notifications d’appels manqués sont activées.",
+  presenceOnline: "En ligne",
+  presenceLastSeen: "Dernière activité : {time}",
+  presenceSharing: "Afficher mon statut d’activité",
+  presenceSharingDetails: "Les contacts qui ont enregistré leurs numéros respectifs peuvent voir votre statut en ligne et votre dernière activité. Désactivez cette option pour masquer les deux.",
+  presenceUnavailable: "Indisponible",
 } satisfies Record<keyof typeof en, string>;

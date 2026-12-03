@@ -1,18 +1,20 @@
 import { HapticPressable as Pressable } from "../../components/HapticPressable";
 import { useState } from "react";
-import { ActivityIndicator, Alert, Linking, View } from "react-native";
-import { ArrowLeft, ChevronRight, Info, Languages, LogOut, Mail, Phone, Shield, Trash2, UserRound, UserRoundX, type LucideIcon } from "lucide-react-native";
+import { ActivityIndicator, Alert, Linking, Switch, View } from "react-native";
+import { ArrowLeft, BellRing, ChevronRight, Clock3 as ClockIcon, Info, Languages, LogOut, Mail, Phone, Shield, Trash2, UserRound, UserRoundX, type LucideIcon } from "lucide-react-native";
 import { nativeApplicationVersion, nativeBuildVersion } from "expo-application";
 import { router } from "expo-router";
 import { displayPhone, isTerminal } from "@famcall/core";
 import { ErrorBanner, Label, Page, useTheme } from "../../components/ui";
 import { useCalling } from "../../state/Calling";
 import { errorMessage } from "../../services/errors";
+import { enableMissedAlerts, useMissedAlertsSupported } from "../../services/missedAlertRegistration";
 import { useSession } from "../../state/Session";
 import { useCallReadiness } from "../../state/CallReadiness";
 import { t } from "../../i18n";
 import { useLanguage } from "../../state/Language";
 import { languageName } from "../../i18n/languages";
+import { usePresenceSettings } from "../../state/Presence";
 
 function SettingsRow({ title, icon: Icon, detail, danger = false, busy = false, disabled = false, testID, onPress }: {
   title: string;
@@ -59,9 +61,13 @@ export default function Settings() {
   const { language, preference } = useLanguage();
   const c = useTheme();
   const { user } = useSession();
+  const missedAlertsSupported = useMissedAlertsSupported(user?.uid);
   const { canCall } = useCallReadiness();
   const { call, logOut } = useCalling();
   const [loggingOut, setLoggingOut] = useState(false);
+  const [enablingAlerts, setEnablingAlerts] = useState(false);
+  const presence = usePresenceSettings();
+  const [savingPresence, setSavingPresence] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const inCall = !!call && !isTerminal(call.status);
   const version = (nativeApplicationVersion ?? "—") +
@@ -78,6 +84,24 @@ export default function Settings() {
     } finally {
       setLoggingOut(false);
     }
+  }
+  async function handleMissedAlerts() {
+    if (enablingAlerts) return;
+    setEnablingAlerts(true);
+    setActionError(null);
+    try {
+      const granted = await enableMissedAlerts();
+      if (granted) Alert.alert(t("missedCallAlerts"), t("missedCallAlertsEnabled"));
+    } catch { setActionError(t("setupRequestError")); }
+    finally { setEnablingAlerts(false); }
+  }
+  async function changePresence(value: boolean) {
+    if (!presence.ready || savingPresence) return;
+    setSavingPresence(true);
+    setActionError(null);
+    try { await presence.setEnabled(value); }
+    catch (error) { setActionError(errorMessage(error)); }
+    finally { setSavingPresence(false); }
   }
   function openLink(url: string) {
     void Linking.openURL(url).catch(error => setActionError(errorMessage(error)));
@@ -104,7 +128,25 @@ export default function Settings() {
       <SettingsRow title={t("callingSetup")} icon={Phone} testID="calling-settings"
         detail={t(canCall ? "callingReady" : "callingSetupNeeded")}
         onPress={() => router.push("/calling-setup")} />
+      {missedAlertsSupported &&
+        <SettingsRow title={t("missedCallAlerts")} icon={BellRing} testID="missed-call-alert-settings"
+          busy={enablingAlerts} disabled={inCall || loggingOut}
+          detail={t("missedCallAlertsDetail")} onPress={() => void handleMissedAlerts()} />}
       <SettingsRow title={t("language")} icon={Languages} detail={preference === "system" ? `${t("systemLanguage")} · ${languageName(language)}` : languageName(language)} testID="language-settings" onPress={() => router.push("/language")} />
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 14, paddingHorizontal: 16, paddingVertical: 18, borderBottomWidth: 1, borderBottomColor: c.line }}>
+        <ClockIcon size={24} color={c.text} />
+        <View style={{ flex: 1, gap: 2 }}>
+          <Label style={{ fontSize: 18, fontWeight: "500" }}>{t("presenceSharing")}</Label>
+          <Label muted style={{ fontSize: 14, lineHeight: 22 }}>{t("presenceSharingDetails")}</Label>
+        </View>
+        {presence.ready ? <Switch
+          testID="presence-sharing"
+          accessibilityLabel={t("presenceSharing")}
+          value={presence.enabled}
+          disabled={savingPresence}
+          onValueChange={value => { void changePresence(value); }}
+        /> : <Label muted>{t("presenceUnavailable")}</Label>}
+      </View>
       <SettingsRow title={t("blocked")} icon={UserRoundX} onPress={() => router.push("/blocked")} />
       <SettingsRow title={t("support")} icon={Mail} onPress={() => openLink("mailto:info@silvergridtech.com")} />
       <SettingsRow title={t("privacy")} icon={Shield} onPress={() => openLink("https://famcall.web.app/privacy")} />

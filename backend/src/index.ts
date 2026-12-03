@@ -10,8 +10,10 @@ import { onSchedule } from "firebase-functions/v2/scheduler";
 import { onDocumentCreated, onDocumentWritten } from "firebase-functions/v2/firestore";
 import { setGlobalOptions } from "firebase-functions/v2";
 import { defineSecret } from "firebase-functions/params";
-import { deliverIncoming, deliverEnded, pushSecrets } from "./push";
+import { deliverIncoming, deliverEnded, deliverMissed, pushSecrets } from "./push";
+import { isFreshMissedCall } from "./missedNotification";
 import { z } from "zod";
+import { updatePresenceState, type PresenceState } from "./presence";
 import {
   HISTORY_DAYS,
   MAX_CALL_MS,
@@ -212,20 +214,77 @@ export const registerDevice = onCall(secure, async (request) => {
   return { ok: true };
 });
 
+// Old production backends do not expose this callable. New clients treat
+// absence as unsupported rather than partially enabling the beta feature.
+export const missedAlertAvailability = onCall({ ...secure, invoker: "public" }, async request => {
+  await identity(request);
+  return { supported: true };
+});
+
+export const resolveMissedCallback = onCall({ ...secure, invoker: "public" }, async request => {
+  const { uid } = await identity(request);
+  const id = parse(callIdSchema, request.data?.callId);
+  const call = (await db.doc("calls/" + id).get()).data() as
+    (CallRecord & { notificationCallbackId?: string }) | undefined;
+  if (!isFreshMissedCall(call, Date.now()) || call.calleeId !== uid || call.notificationCallbackId)
+    throw new HttpsError("failed-precondition", "This missed-call notification is no longer available.");
+  const { id: callId, callerId, calleeId, participants, callerPhone, calleePhone, status,
+    createdAtMs, ringExpiresAtMs, endedAtMs } = call;
+  return { id: callId, callerId, calleeId, participants, callerPhone, calleePhone, status,
+    createdAtMs, ringExpiresAtMs, endedAtMs } satisfies CallRecord;
+});
+
+// Ordinary alerts have a different APNs topic and token from the VoIP channel.
+export const registerMissedAlertDevice = onCall({ ...secure, invoker: "public" }, async request => {
+  const { uid } = await identity(request);
+  const data = parse(z.object({
+    userId: z.string().min(1).max(128),
+    installationId: z.string().uuid(),
+    sequence: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+    token: z.string().min(16).max(4096),
+    type: z.enum(["FCM_ALERT", "APNS_ALERT"]),
+    apnsEnvironment: z.enum(["sandbox", "production"]).default("production"),
+  }), request.data);
+  if (data.userId !== uid)
+    throw new HttpsError("permission-denied", "Sign in again before registering this device.");
+  const ref = db.doc("users/" + uid + "/devices/" + data.installationId + "-missed");
+  await db.runTransaction(async transaction => {
+    const [device, deleting] = await transaction.getAll(ref, db.doc("accountDeletions/" + uid));
+    if (deleting.exists)
+      throw new HttpsError("permission-denied", "This account is being deleted.");
+    const previous = device.data();
+    if (Number(previous?.sequence ?? 0) > data.sequence) return;
+    if (previous?.sequence === data.sequence) {
+      if (previous.invalidated) return;
+      if (previous.token !== data.token || previous.type !== data.type ||
+          previous.apnsEnvironment !== data.apnsEnvironment)
+        throw new HttpsError("failed-precondition", "Device registration changed. Please try again.");
+    }
+    transaction.set(ref, {
+      ...data,
+      invalidated: false,
+      updatedAt: FieldValue.serverTimestamp(),
+      expiresAt: ttl(60),
+    });
+  });
+  return { ok: true };
+});
+
 export const unregisterDevice = onCall({ ...secure, invoker: "public" }, async request => {
   const { uid } = await identity(request);
   const data = parse(z.object({
     installationId: z.string().uuid(),
     sequence: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
   }), request.data);
-  const ref = db.doc("users/" + uid + "/devices/" + data.installationId);
+  const base = "users/" + uid;
+  const refs = ["", "-missed"].map(suffix => db.doc(base + "/devices/" + data.installationId + suffix));
   await db.runTransaction(async transaction => {
-    const [device, deleting] = await transaction.getAll(ref, db.doc("accountDeletions/" + uid));
+    const [deleting, ...devices] = await transaction.getAll(db.doc("accountDeletions/" + uid), ...refs);
     if (deleting.exists) return;
-    if (Number(device.data()?.sequence ?? 0) > data.sequence)
+    if (devices.some(device => Number(device.data()?.sequence ?? 0) > data.sequence))
       throw new HttpsError("failed-precondition", "Device registration changed. Please try again.");
-    // Retain ordering so an upload already in flight cannot re-enable call alerts.
-    transaction.set(ref, {
+    // Retain ordering so an upload already in flight cannot re-enable either push channel.
+    for (const ref of refs) transaction.set(ref, {
       sequence: data.sequence,
       invalidated: true,
       updatedAt: FieldValue.serverTimestamp(),
@@ -238,7 +297,7 @@ export const unregisterDevice = onCall({ ...secure, invoker: "public" }, async r
 export const startCall = onCall(secure, async (request) => {
   const { uid, phone: own } = await identity(request);
   const data = parse(
-    z.object({ phone: z.string(), requestId: z.string().uuid() }),
+    z.object({ phone: z.string(), requestId: z.string().uuid(), missedCallId: callIdSchema.optional() }),
     request.data,
   );
   const normalized = phone(data.phone);
@@ -248,6 +307,8 @@ export const startCall = onCall(secure, async (request) => {
   await rateLimit(uid, "calls-day", 100, 86_400_000);
   const callee = await targetFor(normalized);
   // Match blocked and unregistered responses to avoid exposing a recipient's blocking decision.
+  if (!callee && data.missedCallId)
+    throw new HttpsError("failed-precondition", "This missed-call notification is no longer available.");
   if (!callee)
     throw new HttpsError(
       "unavailable",
@@ -278,6 +339,7 @@ export const startCall = onCall(secure, async (request) => {
       db.doc("accountDeletions/" + callee),
       db.doc("users/" + uid + "/cancelledStarts/" + data.requestId),
     ];
+    const missedRef = data.missedCallId ? db.doc("calls/" + data.missedCallId) : null;
     const [
       previous,
       blockedByCallee,
@@ -287,7 +349,16 @@ export const startCall = onCall(secure, async (request) => {
       callerDeleting,
       calleeDeleting,
       cancelledStart,
-    ] = await t.getAll(...refs);
+      missedSnapshot,
+    ] = await t.getAll(...refs, ...(missedRef ? [missedRef] : []));
+    if (missedRef) {
+      const missed = missedSnapshot?.data() as (CallRecord & { notificationCallbackId?: string }) | undefined;
+      // Recheck account binding at the server: an old number may have changed owners
+      // since notification delivery. Also serialize simultaneous taps on two devices.
+      if (!isFreshMissedCall(missed, now) || missed.calleeId !== uid || missed.callerId !== callee ||
+          missed.callerPhone !== normalized || (missed.notificationCallbackId && missed.notificationCallbackId !== call.id))
+        throw new HttpsError("failed-precondition", "This missed-call notification is no longer available.");
+    }
     if (previous.exists) {
       const old = previous.data() as CallRecord;
       if (old.callerId !== uid || old.calleeId !== callee)
@@ -313,6 +384,7 @@ export const startCall = onCall(secure, async (request) => {
       );
     }
     t.create(ref, { ...call, expiresAt: ttl(HISTORY_DAYS) });
+    if (missedRef) t.update(missedRef, { notificationCallbackId: call.id });
     for (const active of [refs[3], refs[4]])
       t.set(active, { callId: call.id, expiresAtMs: call.ringExpiresAtMs });
     return null;
@@ -527,6 +599,19 @@ export const dispatchCall = onDocumentWritten(
   },
 );
 
+// Separate from the immediate native ring cancellation: alert delivery can retry
+// without delaying cleanup of call signaling or resending end-call pushes.
+export const dispatchMissedCall = onDocumentWritten({
+  document: "calls/{callId}",
+  retry: true,
+  secrets: process.env.FUNCTIONS_EMULATOR === "true" ? [] : pushSecrets,
+}, async event => {
+  const before = event.data?.before.data() as CallRecord | undefined;
+  const after = event.data?.after.data() as CallRecord | undefined;
+  if (before?.status === "ringing" && after?.status === "missed")
+    await deliverMissed(event.data!.after.ref);
+});
+
 export const deleteAccount = onCall({ ...secure, timeoutSeconds: 120 }, async (request) => {
   const { uid } = verifiedPhoneIdentity(request);
   // The job is the durable boundary: rules deny this identity immediately and
@@ -608,4 +693,65 @@ export const pruneHistory = onSchedule({ schedule: "every 24 hours", timeoutSeco
     await Promise.all(expired.docs.map(d => db.recursiveDelete(d.ref)));
     if (expired.size < 100) break;
   }
+});
+
+// Only an authenticated account may update its own projection. Clients cannot
+// write it directly, and private device leases are never exposed by rules.
+export const updatePresence = onCall(secure, async (request) => {
+  const { uid, phone: own } = await identity(request);
+  const event = parse(z.object({
+    userId: z.string().min(1).max(128), deviceId: z.string().uuid(), sequence: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+    active: z.boolean(), enabled: z.boolean().optional(),
+  }), request.data);
+  if (event.userId !== uid) throw new HttpsError("permission-denied", "Account changed.");
+  if (event.enabled !== undefined) await rateLimit(uid, "presence-settings", 10, 60_000);
+  const stateRef = db.doc("users/" + uid + "/presence/state");
+  const viewRef = db.doc("users/" + uid + "/presenceView/status");
+  const prefsRef = db.doc("users/" + uid + "/presencePrefs/visibility");
+  return db.runTransaction(async tx => {
+    const [deleting, state] = await tx.getAll(db.doc("accountDeletions/" + uid), stateRef);
+    if (deleting.exists) throw new HttpsError("permission-denied", "This account is being deleted.");
+    const result = updatePresenceState((state.data() ?? {}) as PresenceState, event, Date.now());
+    if (result.changed) {
+      tx.set(stateRef, result.state);
+      tx.set(viewRef, { ...result.view, phone: own });
+      if (event.enabled !== undefined) tx.set(prefsRef, { enabled: result.enabled });
+    }
+    return { enabled: result.enabled };
+  });
+});
+
+// Return identifiers only after confirming a mutual contact, not a lookup
+// result for arbitrary numbers. Firestore independently checks the same
+// access before returning or streaming any projection.
+export const resolvePresenceContacts = onCall(secure, async request => {
+  const { uid, phone: own } = await identity(request);
+  const { phones } = parse(z.object({ phones: z.array(z.string().max(32)).min(1).max(50) }), request.data);
+  const asked = [...new Set(phones.map(phone))].filter(number => number !== own);
+  if (!asked.length) return { contacts: [] };
+  await rateLimit(uid, "presence-lookup", 15, 60_000);
+  const saved = await db.getAll(...asked.map(number => db.doc("users/" + uid + "/contacts/" + number)));
+  const eligible = asked.filter((_, i) => saved[i]?.exists);
+  if (!eligible.length) return { contacts: [] };
+  const { users } = await getAuth().getUsers(eligible.map(phoneNumber => ({ phoneNumber })));
+  const candidates = users.flatMap(target => target.disabled || !target.phoneNumber || target.uid === uid
+    ? [] : [{ uid: target.uid, phone: target.phoneNumber }]);
+  if (!candidates.length) return { contacts: [] };
+  const contacts = await db.runTransaction(async tx => {
+    if ((await tx.get(db.doc("accountDeletions/" + uid))).exists)
+      throw new HttpsError("permission-denied", "This account is being deleted.");
+    const docs = await tx.getAll(...candidates.flatMap(other => [
+      db.doc("users/" + uid + "/contacts/" + other.phone),
+      db.doc("users/" + other.uid + "/contacts/" + own),
+      db.doc("users/" + uid + "/blocked/" + other.phone),
+      db.doc("users/" + other.uid + "/blocked/" + own),
+      db.doc("accountDeletions/" + other.uid),
+    ]));
+    return candidates.filter((_, i) => {
+      const j = i * 5;
+      return docs[j]?.exists && docs[j + 1]?.exists &&
+        !docs[j + 2]?.exists && !docs[j + 3]?.exists && !docs[j + 4]?.exists;
+    });
+  }, { readOnly: true });
+  return { contacts };
 });

@@ -173,5 +173,13 @@ export const ur = {
   "version": "ورژن {version}",
   "noEmergency": "FamCall ہنگامی کالوں کی سہولت نہیں دیتا۔",
   "contactsPermission": "FamCall میں شامل کرنے کے لیے اپنے رابطوں میں سے کسی کو منتخب کریں۔",
-  "testBuild": "مقامی ٹیسٹ بلڈ"
+  "testBuild": "مقامی ٹیسٹ بلڈ",
+  "missedCallAlerts": "چھوٹی ہوئی کالوں کی اطلاعات",
+  "missedCallAlertsDetail": "بے جواب FamCall کالوں کے لیے فون کی اطلاعات فعال کریں۔",
+  "missedCallAlertsEnabled": "چھوٹی ہوئی کالوں کی اطلاعات فعال ہیں۔",
+  presenceOnline: "آن لائن",
+  presenceLastSeen: "آخری بار فعال: {time}",
+  presenceSharing: "میری سرگرمی کی حالت دکھائیں",
+  presenceSharingDetails: "جن لوگوں نے ایک دوسرے کا نمبر محفوظ کیا ہے وہ آپ کی آن لائن حالت اور آخری سرگرمی دیکھ سکتے ہیں۔ اسے بند کرنے سے دونوں چھپ جائیں گی۔",
+  presenceUnavailable: "دستیاب نہیں",
 } satisfies Record<keyof typeof en, string>;
